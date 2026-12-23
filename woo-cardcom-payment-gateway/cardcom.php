@@ -3,8 +3,8 @@
 Plugin Name: CardCom Payment Gateway
 Plugin URI: https://support.cardcom.solutions/hc/he/articles/360007128393-%D7%97%D7%99%D7%91%D7%95%D7%A8-%D7%94%D7%A1%D7%9C%D7%99%D7%A7%D7%94-%D7%9C%D7%97%D7%A0%D7%95%D7%AA-%D7%95%D7%95%D7%A8%D7%93%D7%A4%D7%A8%D7%A1-Wordpress-Woocommerce-Payment-WOO
 Description: CardCom Payment gateway for Woocommerce
-Version: 3.6.0.2
-Changes: 3.6.0.2 - installment commission (Cardcom terminal commissions on customer) is added to the order as a "Payment commission" fee line, so the order total, the Capture Charge amount and its invoice include it (bugs 7719/7720). 3.6.0.1 - payments are accepted when the Cardcom terminal setting changes the operation (suspended J5 deal, charge, or saved card with J5 hold) instead of failing with "operation mismatch"; result 701 (J5) counts as success; Capture Charge orders charged directly are completed and not captured again; empty Order Status on Capture Charge means on-hold; order payment details visible again. 3.6.0.0 - security hardening release -saved cards only usable by their logged-in owner; payment results verified against the order (payment page, operation, amount, currency); subscription card changes require the owner; secrets removed from logs and e-mails; IPN processing serialised; new minimums PHP 8.2, WordPress 7.0, WooCommerce 11.1 with admin advisories for unpatched versions. Bug fixes: Capture Charge no longer stores an empty token from a failed first attempt (7577); changing the card on a subscription keeps it a subscription under HPOS/object cache, takes it off manual renewal and charges renewals to the new card (7610). Renewal orders store their deal and document numbers so the Cardcom refund/cancel actions work on them.
+Version: 3.6.0.3
+Changes: 3.6.0.3 - calls to Cardcom wait up to 15 s instead of 5-10 s, so a slow reply no longer fails the payment page with error 999 ("cURL error 28"); retries of one call stop after 25 s in total; the error e-mail says how many tries were made and for how long; a failed subscription renewal is reported to WooCommerce Subscriptions, so its automatic payment retries work, and retries and later renewals use the card the customer replaced or paid the failed renewal with (6511); when a card charge gets no reply, Cardcom is asked for its result before the order is marked. 3.6.0.2 - installment commission (Cardcom terminal commissions on customer) is added to the order as a "Payment commission" fee line, so the order total, the Capture Charge amount and its invoice include it (bugs 7719/7720). 3.6.0.1 - payments are accepted when the Cardcom terminal setting changes the operation (suspended J5 deal, charge, or saved card with J5 hold) instead of failing with "operation mismatch"; result 701 (J5) counts as success; Capture Charge orders charged directly are completed and not captured again; empty Order Status on Capture Charge means on-hold; order payment details visible again. 3.6.0.0 - security hardening release -saved cards only usable by their logged-in owner; payment results verified against the order (payment page, operation, amount, currency); subscription card changes require the owner; secrets removed from logs and e-mails; IPN processing serialised; new minimums PHP 8.2, WordPress 7.0, WooCommerce 11.1 with admin advisories for unpatched versions. Bug fixes: Capture Charge no longer stores an empty token from a failed first attempt (7577); changing the card on a subscription keeps it a subscription under HPOS/object cache, takes it off manual renewal and charges renewals to the new card (7610). Renewal orders store their deal and document numbers so the Cardcom refund/cancel actions work on them.
 Author: CardCom
 Author URI: http://www.cardcom.co.il
 Requires at least: 7.0
@@ -179,8 +179,22 @@ function woocommerce_cardcom_init()
         static $IsActivateInvoiceForPaypal;
         static $SendToEmailInvoiceForPaypal;
         static $debug_logging;
-        static $plugin = "WOO-3.6.0.2";
+        static $plugin = "WOO-3.6.0.3";
         static $CardComURL = 'https://secure.cardcom.solutions'; // Production URL
+        // Seconds to wait for one Cardcom reply. Creating a payment page can take 3-4 s on our side, plus network.
+        const HTTP_TIMEOUT = 15;
+        // Upper bound in seconds for all tries of one call in cardcom_post (stays under PHP's usual 30 s limit).
+        const HTTP_RETRY_BUDGET = 25;
+        // Seconds to wait when asking for the result of a charge that got no reply.
+        const HTTP_LOOKUP_TIMEOUT = 10;
+        // Seconds after a lost reply in which "no such charge" is not final: Cardcom may still be processing the charge.
+        const UNKNOWN_CHARGE_GRACE = 300;
+        // Order meta (JSON): the charge whose result is unknown, see post_token_charge.
+        const UNKNOWN_REFERENCE_META = '_cardcom_unknown_reference';
+        // Order meta: how many times the charge of this renewal got no reply. Set only while its result is unknown.
+        const UNKNOWN_CHARGE_META = '_cardcom_unknown_charge';
+        // Minutes to wait before checking an unknown renewal charge again.
+        const UNKNOWN_CHARGE_DELAYS = array(10, 60, 360, 1440);
 
         //declaring properties because dynamic properties are no longer supported in PHP 8.2
         public string $url;
@@ -344,6 +358,7 @@ function woocommerce_cardcom_init()
                 add_action('woocommerce_subscription_renewal_payment_complete', array($this, 'cardcom_subscription_renewal_payment_complete'), 10, 2);
                 add_action('woocommerce_subscription_payment_failed', array($this, 'cardcom_subscription_payment_failed'), 10, 2);
                 add_action('woocommerce_subscription_renewal_payment_failed', array($this, 'cardcom_subscription_renewal_payment_failed'), 10);
+                add_action('woocommerce_subscription_failing_payment_method_updated_' . $this->id, array($this, 'cardcom_failing_payment_method_updated'), 10, 2);
                 // ===================================== Subscription Status Change Actions ==================================== //
                 add_action('woocommerce_subscription_status_updated', array($this, 'cardcom_subscription_status_updated'), 10, 3);
                 add_action('woocommerce_subscription_status_active', array($this, 'cardcom_subscription_status_active'), 10);
@@ -446,7 +461,7 @@ function woocommerce_cardcom_init()
 
                 $data = wp_remote_post(self::$CardComURL . '/api/v11/Documents/CancelDoc',array(
                     'body'    => $urlencoded,
-                    'timeout' => '7',
+                    'timeout' => self::HTTP_TIMEOUT,
                     'redirection' => 0, // never follow redirects with credentials in the body
                     'httpversion' => '1.0',
                     'blocking' => true,
@@ -528,7 +543,7 @@ function woocommerce_cardcom_init()
 
                 $data = wp_remote_post(self::$CardComURL . '/api/v11/Transactions/RefundByTranzactionId',array(
                     'body'    => $urlencoded,
-                    'timeout' => '7',
+                    'timeout' => self::HTTP_TIMEOUT,
                     'redirection' => 0, // never follow redirects with credentials in the body
                     'httpversion' => '1.0',
                     'blocking' => true,
@@ -696,7 +711,7 @@ function woocommerce_cardcom_init()
 
                 $urlencoded = http_build_query($initParams);
                 $args = array('body' => $urlencoded,
-                    'timeout' => '5',
+                    'timeout' => self::HTTP_TIMEOUT,
                     'redirection' => 0, // never follow redirects with credentials in the body
                     'httpversion' => '1.0',
                     'blocking' => true,
@@ -830,6 +845,15 @@ function woocommerce_cardcom_init()
                         $order->update_status('failed', __("Capture Charge - No token stored on order, charge not sent", 'cardcom'));
                         return;
                     }
+                    $unknown = $this->check_unknown_charge($order);
+                    if ($unknown['state'] === 'wait') {
+                        $order->update_status('failed', __("Capture Charge - the result of an earlier charge is not known yet. Check the deal in Cardcom before charging again.", 'cardcom'));
+                        return;
+                    }
+                    if ($unknown['state'] === 'paid') {
+                        $this->settle_found_charge($order, $unknown);
+                        return;
+                    }
                     if ($this->invoice == '1') {
                         $body = self::initInvoice($order->get_id(), self::$cvv_free_trm);
                     } else {
@@ -859,19 +883,16 @@ function woocommerce_cardcom_init()
                     $urlencoded = http_build_query($this->senitize($body));
                     $urlencoded = $this->append_api_password($urlencoded);
                     $args = array('body' => $urlencoded,
-                        'timeout' => '7',
+                        'timeout' => self::HTTP_TIMEOUT,
                         'redirection' => 0, // never follow redirects with credentials in the body
                         'httpversion' => '1.0',
                         'blocking' => true,
                         'headers' => array(),
                         'cookies' => array());
-                    $response = $this->cardcom_post(self::$CardComURL . '/interface/ChargeToken.aspx', $args);
-                    $wp_body = wp_remote_retrieve_body($response);
-                    if (is_wp_error($wp_body)) {
-                        $order->update_status('failed', "WP Error" . "\n\r " . $response->get_error_message() . ' | ');
+                    $exp = $this->post_token_charge($order, $args, $body);
+                    if (!isset($exp['ResponseCode'])) {
+                        $order->update_status('failed', __("Capture Charge - no reply from Cardcom, so the result of the charge is not known. Check the deal in Cardcom before charging again.", 'cardcom'));
                     } else {
-                        $exp = array();
-                        parse_str($wp_body, $exp);
                         $responseCode = self::try_parse_int($exp['ResponseCode']);
                         $responseDescription = $exp['Description'];
                         if (self::is_token_charge_paid($exp)) { // Charging succeeded (608: it already succeeded earlier)
@@ -1416,6 +1437,8 @@ function woocommerce_cardcom_init()
                 self::cardcom_log($log_title, "Detected subscription payment method change for subscription: " . $order_id);
                 return $this->process_change_subscription_payment_method( $order );
             }
+            $resolved = $this->resolve_unknown_charge_before_payment($order);
+            if ($resolved !== null) return $resolved;
             $this->operationToPerform = $this->operation;
             $isPCI = $this->cerPCI === '1';
             $paymentTokenValue = $this->get_post('wc-cardcom-payment-token'); // Selected Saved-Payment-method/Token by user
@@ -1424,14 +1447,19 @@ function woocommerce_cardcom_init()
                 $paymentTokenValue = null;
             }
             $savePaymentMethod = $this->get_post('wc-cardcom-new-payment-method'); // Checkbox if user wishes to save payment method.
-            $savePaymentMethod = isset($savePaymentMethod) && $savePaymentMethod === 'true';
+            // The classic form posts 'true'; the block checkout sends a boolean, which WooCommerce turns into '1'.
+            $savePaymentMethod = $savePaymentMethod === 'true' || $savePaymentMethod === '1';
             $didUserSelectedSavedToken = isset($paymentTokenValue) && $paymentTokenValue !== 'new';
             // ========== Set Meta Data if: Must save token on user OR user wishes to save token as saved payment method ========== //
             // ========== The 2 above can only occur if user didn't select any saved-payment-method/token ========== //
             if ($didUserSelectedSavedToken === false && ($this->must_save_token_on_user($order) || $savePaymentMethod)) {
-                $order->add_meta_data("save_token_on_user", 'true');
+                $order->update_meta_data("save_token_on_user", 'true');
                 $order->save_meta_data();
                 self::cardcom_log($log_title, "Saving Token on User");
+            } else if ($order->get_meta("save_token_on_user") !== '') {
+                // Left by an earlier attempt to pay this order: only the customer's last choice counts.
+                $order->delete_meta_data("save_token_on_user");
+                $order->save_meta_data();
             }
             // ========== Split the flow by operation ========== //
             // ================================================= //
@@ -1596,6 +1624,20 @@ function woocommerce_cardcom_init()
             return $result;
         }
 
+        /**
+         * process_payment result that shows the customer why the payment failed. The classic checkout shows the error
+         * notice, the block checkout shows 'message' (only when the result is exactly 'failure'). The block checkout
+         * never displays the notice, and a notice left in the session rejects every later attempt with the old error.
+         *
+         * @param $message string
+         * @return array
+         */
+        private function payment_failed($message)
+        {
+            if (defined('REST_REQUEST') && REST_REQUEST) wc_clear_notices();
+            return array('result' => 'failure', 'message' => $message);
+        }
+
         /** Duplicate code turned into a method.
          *  This Navigates where merchant wants the user to insert Credit Card info
          *  This method is not relevant charging old tokens and Operations 4 + 5 as their always directed to LP page
@@ -1637,8 +1679,7 @@ function woocommerce_cardcom_init()
                 $this->last_lowprofile_error = '';
                 $redirect = $this->GetRedirectURL($order_id);
                 if ($this->last_lowprofile_error !== '') {
-                    // 'failure' makes classic and block checkout show the message instead of a silent bounce.
-                    return array('result' => 'failure', 'message' => $this->last_lowprofile_error);
+                    return $this->payment_failed($this->last_lowprofile_error);
                 }
                 return array(
                     'result' => 'success',
@@ -1676,11 +1717,7 @@ function woocommerce_cardcom_init()
                     $message = $error['notice'];           
                 }
             
-                return array(
-                    'result' => 'fail',
-                    'redirect' => $redirectTo,
-                    'message'  => $message 
-                );
+                return $this->payment_failed($message) + array('redirect' => $redirectTo);
             }
         }
 
@@ -1824,7 +1861,7 @@ function woocommerce_cardcom_init()
             $params = apply_filters('cardcom_redirect_url_params', $params, $order_id);
             $urlencoded = http_build_query($this->senitize($params));
             $args = array('body' => $urlencoded,
-                'timeout' => '5',
+                'timeout' => self::HTTP_TIMEOUT,
                 'redirection' => 0, // never follow redirects with credentials in the body
                 'httpversion' => '1.0',
                 'blocking' => true,
@@ -1888,31 +1925,195 @@ function woocommerce_cardcom_init()
             }
         }
 
+        /** Clock for cardcom_post's retry budget (seconds); a method so tests can fake it. */
+        protected function http_now()
+        {
+            return microtime(true);
+        }
+
         //Handle Post to Cardcom
         function cardcom_post($url, $args)
         {
+            $started = $this->http_now();
             // 1st try
             $response = wp_remote_post($url, $args); // SERVER CALL
-            // Try 3 more times if fails
+            $tries = 1;
+            // Try up to 3 more times if it fails, but all tries together stay within HTTP_RETRY_BUDGET:
+            // a quick failure (connection refused) is retried as before, a timeout leaves room for one short retry at most.
             if (is_wp_error($response)) {
                 $counter = 3;
                 while ($counter > 0) {
-                    $response = wp_remote_post($url, $args); // SERVER CALL
-                    $counter--;
+                    $remaining = self::HTTP_RETRY_BUDGET - ($this->http_now() - $started);
+                    if ($remaining < 3) {
+                        $counter = 0;
+                    } else {
+                        $args['timeout'] = min(self::HTTP_TIMEOUT, (int)floor($remaining));
+                        $response = wp_remote_post($url, $args); // SERVER CALL
+                        $tries++;
+                        $counter--;
+                    }
                     // ======= Success ======= //
                     if (is_wp_error($response) == false) {
                         break;
                     }
-                    // ======= Fails (Write error message ONCE if after the other 3 tries ALSO failed) ======= //
+                    // ======= Fails (Write error message ONCE if the retries ALSO failed or the time budget ran out) ======= //
                     if ($counter == 0) {
                         // Always log critical API connection failures
                         error_log("Cardcom ::: post failed ::: Url : " . $url);
-                        $error = $response->get_error_message();
+                        $error = $response->get_error_message() . " (" . wp_parse_url($url, PHP_URL_PATH) . ": no reply after "
+                            . $tries . " tries in " . round($this->http_now() - $started, 1) . " s)";
                         $this->HandleError('999', $error, $args);
                     }
                 }
             }
             return $response;
+        }
+
+        /**
+         * Asks Cardcom whether a ChargeToken charge went through, by the UniqAsmachta it was sent with. A token charge
+         * has no LowProfile page to query, and Cardcom stores the reference only for a successful deal.
+         *
+         * @param array $request the ChargeToken request parameters
+         * @return string|false|null deal number when charged, false when there is no such charge, null when unknown
+         */
+        private function find_token_charge($request)
+        {
+            $response = wp_remote_post(self::$CardComURL . '/Interface/GetUniqAsmachtaInfo.aspx', array(
+                'body' => http_build_query(array(
+                    'terminalnumber' => $request['terminalnumber'],
+                    'name' => $request['username'],
+                    'UniqAsmachta' => $request['TokenToCharge.UniqAsmachta'],
+                )),
+                'timeout' => self::HTTP_LOOKUP_TIMEOUT,
+                'redirection' => 0,
+                'httpversion' => '1.0',
+            ));
+            $result = array();
+            parse_str((string)wp_remote_retrieve_body($response), $result);
+            $code = isset($result['ResponseCode']) ? (string)$result['ResponseCode'] : '';
+            $deal = isset($result['InternalDealNumber']) ? (string)$result['InternalDealNumber'] : '';
+            self::cardcom_log("find_token_charge", "ResponseCode " . $code . ", deal " . $deal);
+            if ($code === '0' && ctype_digit($deal) && (int)$deal > 0) return $deal;
+            return $code === '99998' ? false : null;
+        }
+
+        /**
+         * Sends a ChargeToken request. When the reply is lost, or Cardcom answers with its general error 9999, the
+         * charge may still have gone through, so Cardcom is asked for the result. While it is not known, the details of
+         * the charge are kept on the order, and check_unknown_charge must run before the order is charged again.
+         *
+         * @param WC_Order $order
+         * @param array $args    wp_remote_post arguments
+         * @param array $request the request parameters $args was built from
+         * @param array $card    a customer's payment only: 'token_id' of the saved card (0 for a new card), 'save' box
+         * @return array the parsed reply; without a ResponseCode when the result is still not known, with 'FromLookup'
+         *               when it comes from the lookup (which returns no card and no document)
+         */
+        private function post_token_charge($order, $args, $request, $card = array())
+        {
+            $result = array();
+            parse_str((string)wp_remote_retrieve_body($this->cardcom_post(self::$CardComURL . '/interface/ChargeToken.aspx', $args)), $result);
+            if (!isset($result['ResponseCode']) || $result['ResponseCode'] === '9999') {
+                $deal = $this->find_token_charge($request);
+                if ($deal) {
+                    $result = array('ResponseCode' => '0', 'InternalDealNumber' => $deal, 'FromLookup' => true);
+                } else if ($deal === null || !isset($result['ResponseCode'])) {
+                    $order->update_meta_data(self::UNKNOWN_REFERENCE_META, wp_json_encode(array(
+                        'order' => $order->get_id(),
+                        'reference' => $request['TokenToCharge.UniqAsmachta'],
+                        // Cardcom keeps references per terminal; the setting can change before the next lookup.
+                        'terminal' => (string)$request['terminalnumber'],
+                        'user' => (string)$request['username'],
+                        'sum' => $request['TokenToCharge.SumToBill'],
+                        'currency' => $order->get_currency(),
+                        'time' => time(),
+                        'card' => $card,
+                    )));
+                    $order->save();
+                    return array();
+                }
+            }
+            $order->delete_meta_data(self::UNKNOWN_REFERENCE_META);
+            return $result;
+        }
+
+        /**
+         * Asks Cardcom about the charge of this order that got no reply. Call it before charging the order again.
+         *
+         * @param WC_Order $order
+         * @return array 'state': 'none' (no such charge, free to charge), 'wait' (still not known, do not charge) or
+         *               'paid' (went through: 'deal' is its number and 'charge' its stored details)
+         */
+        private function check_unknown_charge($order)
+        {
+            $charge = json_decode((string)$order->get_meta(self::UNKNOWN_REFERENCE_META), true);
+            // The order id guards against meta copied from another order.
+            if (!is_array($charge) || empty($charge['reference']) || (int)$charge['order'] !== (int)$order->get_id()) {
+                return array('state' => 'none');
+            }
+            $deal = $this->find_token_charge(array(
+                'terminalnumber' => $charge['terminal'],
+                'username' => $charge['user'],
+                'TokenToCharge.UniqAsmachta' => $charge['reference'],
+            ));
+            if ($deal) return array('state' => 'paid', 'deal' => $deal, 'charge' => $charge);
+            $final = $deal === false && time() - (int)$charge['time'] >= self::UNKNOWN_CHARGE_GRACE;
+            return array('state' => $final ? 'none' : 'wait');
+        }
+
+        /**
+         * Applies a charge found by check_unknown_charge to its order: keeps the deal number and the card, and marks the
+         * order as paid. When the order now has another total, it goes on hold for the merchant instead.
+         *
+         * @param WC_Order $order
+         * @param array $found result of check_unknown_charge
+         * @return bool true when the order is paid
+         */
+        private function settle_found_charge($order, $found)
+        {
+            $charge = $found['charge'];
+            $order->delete_meta_data(self::UNKNOWN_CHARGE_META);
+            $order->delete_meta_data(self::UNKNOWN_REFERENCE_META);
+            $order->add_order_note(__("Cardcom internal deal number ", 'cardcom') . $found['deal']);
+            $order->update_meta_data('cardcom_internal_deal_number', $found['deal']);
+            if ($order->get_meta('cardcom_charge_captured') === 'no') $order->update_meta_data('cardcom_charge_captured', 'yes');
+            self::store_token_charge_references($order, array('InternalDealNumber' => $found['deal'])); // saves the order
+            if ($charge['card']) {
+                $token = $charge['card']['token_id'] ? WC_Payment_Tokens::get((int)$charge['card']['token_id']) : null;
+                if ($token && $token->get_gateway_id() === $this->id) {
+                    $clone_token = $this->duplicate_cardcom_token($token);
+                    $this->save_token_in_order($clone_token, $order);
+                    $this->save_token_in_order_v2($clone_token, $order);
+                } else {
+                    $this->note_card_not_saved($order, !empty($charge['card']['save']));
+                }
+            }
+            if ($charge['sum'] !== number_format($order->get_total(), 2, '.', '') || $charge['currency'] !== $order->get_currency()) {
+                // When the store's paid status is "on-hold" too, WooCommerce would take this for a full payment.
+                $not_paid = function () { return 'processing'; };
+                add_filter('woocommerce_payment_complete_order_status', $not_paid, PHP_INT_MAX);
+                try {
+                    $order->update_status('on-hold', sprintf(__('Cardcom: an earlier charge of %1$s %2$s went through (deal %3$s), but the order total is different now. Collect or refund the difference.', 'cardcom'),
+                        $charge['sum'], $charge['currency'], $found['deal']));
+                } finally {
+                    remove_filter('woocommerce_payment_complete_order_status', $not_paid, PHP_INT_MAX);
+                }
+                return false;
+            }
+            $order->payment_complete($found['deal']);
+            return true;
+        }
+
+        /**
+         * A lookup returns no card, so a new card cannot be kept. Tells the merchant when something depends on it.
+         *
+         * @param WC_Order $order
+         * @param bool $save_requested the customer asked to save the card
+         */
+        private function note_card_not_saved($order, $save_requested)
+        {
+            if (!$save_requested && !$this->order_contains_subscription($order->get_id())) return;
+            $order->add_order_note(__('Cardcom: the payment went through, but the reply with the card was lost, so the card is not saved. If this order has a subscription, ask the customer to update its card before the next renewal.', 'cardcom'));
         }
 
         /**
@@ -2806,7 +3007,7 @@ function woocommerce_cardcom_init()
             # encode information
             $urlencoded = http_build_query($this->senitize($vars));
             $args = array('body' => $urlencoded,
-                'timeout' => '5',
+                'timeout' => self::HTTP_TIMEOUT,
                 'redirection' => 0, // never follow redirects with credentials in the body
                 'httpversion' => '1.0',
                 'blocking' => true,
@@ -3237,7 +3438,7 @@ function woocommerce_cardcom_init()
             $urlencoded = http_build_query($this->senitize($params));
             $urlencoded = $this->append_api_password($urlencoded);
             $args = array('body' => $urlencoded,
-                'timeout' => '10',
+                'timeout' => self::HTTP_TIMEOUT,
                 'redirection' => 0, // never follow redirects with credentials in the body
                 'httpversion' => '1.0',
                 'blocking' => true,
@@ -3246,11 +3447,10 @@ function woocommerce_cardcom_init()
             // =============================================================== //
             // =================== Get Response and handle =================== //
             // =============================================================== //
-            $response = $this->cardcom_post(self::$CardComURL . '/interface/ChargeToken.aspx', $args);
-            
-            $body = wp_remote_retrieve_body($response);
-            $responseArray = array();
-            parse_str($body, $responseArray);
+            $responseArray = $this->post_token_charge($order, $args, $params, array(
+                'token_id' => isset($token) ? $token->get_id() : 0,
+                'save' => $save_token_for_user_bool,
+            ));
             self::cardcom_log_wc( 'cardcom-log-2024', $responseArray );
             $this->InternalDealNumberPro = 0;
             
@@ -3354,6 +3554,7 @@ function woocommerce_cardcom_init()
                     }
                 } else {
                     self::cardcom_log($log_title, "No token was found for order " . $order_id);
+                    if (!empty($responseArray['FromLookup'])) $this->note_card_not_saved($order, $save_token_for_user_bool);
                 }
                 // ================ If Capture-Charge Deal, set more meta data on order ================ //
                 if ($this->operation == '6') {
@@ -3390,7 +3591,11 @@ function woocommerce_cardcom_init()
                 $descErrorPrefix = __("Failed billing attempt : ", 'cardcom');
                 self::cardcom_log("charge_token Response",
                     isset($respCode) ? "'ResponseCode' was not 0 or 608. It was " . $respCode : "'ResponseCode' Not found");
-                if (isset($respDesc)) {
+                if ($respCode === null) {
+                    // Trying again on this order is safe: process_payment looks for this charge first.
+                    wc_add_notice(__('We could not get the result of the payment. Please wait a few minutes and try again, or contact the store.', 'cardcom'), 'error');
+                    $order->add_order_note($descErrorPrefix . ' ' . __('no reply from Cardcom, so the result of the charge is not known. Check the deal in Cardcom.', 'cardcom'));
+                } else if (isset($respDesc)) {
                     wc_add_notice($respDesc, 'error');
                     $order->add_order_note($descErrorPrefix . ' ' . $respDesc);
                 } else {
@@ -3645,6 +3850,9 @@ function woocommerce_cardcom_init()
                 $order->save();
                 // add_post_meta($order_id, 'CardcomToken_expiry_month', $token->get_expiry_month(), true);
                 $order->update_meta_data( 'CardcomToken_expiry_month', $token->get_expiry_month() );
+                // Which order this card was saved on. WooCommerce Subscriptions copies the meta to renewal orders, so
+                // the order id tells a card the customer paid this order with from a copied value.
+                $order->update_meta_data( '_cardcom_paid_card', $order_id . ':' . $token->get_id() );
                 $order->save();
                 self::cardcom_log($log_title, "Saved token in Order : " . $order_id);
             } else {
@@ -3793,11 +4001,21 @@ function woocommerce_cardcom_init()
                 // ======================================================================= //
                 // =============== Get Cardcom's saved payment method (Token) ============ //
                 // ======================================================================= //
-                $billingToken = $this->get_cardcom_token_from_order($renewal_order);
+                // First the charge of this order that got no reply, if any: the renewal's own, or the customer's payment.
+                $unknown = $this->check_unknown_charge($renewal_order);
+                if ($unknown['state'] === 'wait') {
+                    $this->schedule_unknown_charge_check($renewal_order, $msg_prefix);
+                    return;
+                }
+                if ($unknown['state'] === 'paid') {
+                    $this->settle_found_charge($renewal_order, $unknown);
+                    return;
+                }
+                $billingToken = $this->get_renewal_token($renewal_order);
                 // ------------ If not found, report to merchant ------------ //
                 if (isset($billingToken) === false) {
                     $renewal_order->add_order_note($msg_prefix . __("Could not find payment token for subscription ", 'cardcom'));
-                    WC_Subscriptions_Manager::process_subscription_payment_failure_on_order($renewal_order);
+                    self::mark_renewal_failed($renewal_order);
                     $renewal_order->save();
                     return;
                 }
@@ -3814,11 +4032,7 @@ function woocommerce_cardcom_init()
                     self::cardcom_log($log_title, "initTerminal method used");
                     $request = self::initTerminal($renewal_order_id, self::$cvv_free_trm);
                 }
-                $UniqAsmachta = "renewal_order" . $renewal_order_id . $this->GetCurrentURL();
-                if (strlen($UniqAsmachta) > 50) {
-                    $UniqAsmachta = substr($UniqAsmachta, 0, 50);
-                }
-                $request['TokenToCharge.UniqAsmachta'] = $UniqAsmachta;
+                $request['TokenToCharge.UniqAsmachta'] = substr("renewal_order" . $renewal_order_id . $this->GetCurrentURL(), 0, 50);
                 // Ignored by Cardcom when an invoice is created (invoice=1) -- it answers 608 instead,
                 // which is_token_charge_paid() below also treats as paid.
                 $request['TokenToCharge.UniqAsmachtaReturnOriginal'] = "true";
@@ -3836,7 +4050,7 @@ function woocommerce_cardcom_init()
                 $urlencoded = http_build_query($this->senitize($request));
                 $urlencoded = $this->append_api_password($urlencoded);
                 $args = array('body' => $urlencoded,
-                    'timeout' => '10',
+                    'timeout' => self::HTTP_TIMEOUT,
                     'redirection' => 0, // never follow redirects with credentials in the body
                     'httpversion' => '1.0',
                     'blocking' => true,
@@ -3846,11 +4060,14 @@ function woocommerce_cardcom_init()
                 // ======================================================================= //
                 // ======================= Send and Handle Response ====================== //
                 // ======================================================================= //
-                $response = $this->cardcom_post(self::$CardComURL . '/interface/ChargeToken.aspx', $args);
+                $responseArray = $this->post_token_charge($renewal_order, $args, $request);
                 WC_Gateway_Cardcom::cardcom_log($log_title, "GOT Response");
-                $body = wp_remote_retrieve_body($response);
-                $responseArray = array();
-                parse_str($body, $responseArray);
+                if (!isset($responseArray['ResponseCode'])) {
+                    $this->schedule_unknown_charge_check($renewal_order, $msg_prefix);
+                    return;
+                }
+                $renewal_order->delete_meta_data(self::UNKNOWN_CHARGE_META);
+                $renewal_order->delete_meta_data(self::UNKNOWN_REFERENCE_META);
                 $cardcom_internal_deal_number = isset($responseArray['InternalDealNumber']) ? $responseArray['InternalDealNumber'] : 'N/A';
                 $respCode = isset($responseArray['ResponseCode']) ? $responseArray['ResponseCode'] : null;
                 WC_Gateway_Cardcom::cardcom_log($log_title, "respCode " . $respCode);
@@ -3873,16 +4090,172 @@ function woocommerce_cardcom_init()
                     self::cardcom_log($log_title, "Deal Failed with: " . $renewal_order_id);
                     $renewal_order->add_order_note($msg_prefix . __("Scheduled payment for Renewal Order", "cardcom")
                         . " # " . $renewal_order_id . " ❌ " . $payment_date_time);
-                    WC_Subscriptions_Manager::process_subscription_payment_failure_on_order($renewal_order);
+                    self::mark_renewal_failed($renewal_order);
                 }
                 WC_Gateway_Cardcom::cardcom_log($log_title, "Task completed");
             } catch (Exception $exception) {
                 self::cardcom_error_log($log_title, $exception);
                 $renewal_order->add_order_note($msg_prefix . __("Scheduled payment for Renewal Order", "cardcom")
                     . " # " . $renewal_order_id . " ❌ " . $payment_date_time . " Ended with an error. Please send logs and call support");
-                WC_Subscriptions_Manager::process_subscription_payment_failure_on_order($renewal_order);
+                self::mark_renewal_failed($renewal_order);
             }
             $renewal_order->save();
+        }
+
+        /**
+         * The result of a renewal charge is not known. The order stays pending, not failed: a failed renewal invites the
+         * customer to pay by hand, and that payment has another reference, so they could be charged twice.
+         *
+         * @param $renewal_order WC_Order
+         * @param $msg_prefix string
+         */
+        private function schedule_unknown_charge_check($renewal_order, $msg_prefix)
+        {
+            $attempt = (int)$renewal_order->get_meta(self::UNKNOWN_CHARGE_META);
+            $renewal_order->update_meta_data(self::UNKNOWN_CHARGE_META, $attempt + 1);
+            if (isset(self::UNKNOWN_CHARGE_DELAYS[$attempt]) && function_exists('as_schedule_single_action')) {
+                $minutes = self::UNKNOWN_CHARGE_DELAYS[$attempt];
+                as_schedule_single_action(time() + $minutes * 60, 'cardcom_check_unknown_renewal_charge', array($renewal_order->get_id()), 'cardcom');
+                $renewal_order->add_order_note($msg_prefix . sprintf(__('no reply, so the result of the renewal charge is not known. It will be checked again in %d minutes.', 'cardcom'), $minutes));
+            } else {
+                $renewal_order->add_order_note($msg_prefix . __('no reply, so the result of the renewal charge is not known. Check the deal in Cardcom before charging again.', 'cardcom'));
+            }
+            $renewal_order->save();
+        }
+
+        /**
+         * Scheduled check of a renewal whose charge got no reply. Runs the renewal again, which first asks Cardcom for
+         * the earlier charge and charges only if there is none. A renewal that is no longer due is never charged.
+         *
+         * @param $order_id int
+         */
+        public function check_unknown_renewal_charge($order_id)
+        {
+            $order = wc_get_order($order_id);
+            if (!$order || !$order->get_meta(self::UNKNOWN_CHARGE_META)) return;
+            if (!$order->needs_payment() || !$this->has_live_subscription($order)) {
+                $this->report_unneeded_charge($order);
+                return;
+            }
+            // Still the scheduled renewal attempt, so a decline must get the store's automatic retries.
+            add_filter('wcs_is_scheduled_payment_attempt', '__return_true');
+            try {
+                $this->cardcom_scheduled_subscription_payment($order->get_total(), $order);
+            } finally {
+                remove_filter('wcs_is_scheduled_payment_attempt', '__return_true');
+            }
+        }
+
+        /**
+         * @param $renewal_order WC_Order
+         * @return bool false when every subscription of the order has ended, so it must not be charged
+         */
+        private function has_live_subscription($renewal_order)
+        {
+            if (!function_exists('wcs_get_subscriptions_for_renewal_order')) return true;
+            foreach (wcs_get_subscriptions_for_renewal_order($renewal_order) as $subscription) {
+                if ($subscription->has_status(array('active', 'on-hold', 'pending'))) return true;
+            }
+            return false;
+        }
+
+        /**
+         * The renewal was cancelled or paid in another way while its charge was unknown. If the charge did go through,
+         * the customer has to get it back, so tell the merchant.
+         *
+         * @param $order WC_Order
+         */
+        private function report_unneeded_charge($order)
+        {
+            $unknown = $this->check_unknown_charge($order);
+            if ($unknown['state'] === 'wait') {
+                $this->schedule_unknown_charge_check($order, __("Cardcom", "cardcom") . ": ");
+                return;
+            }
+            $order->delete_meta_data(self::UNKNOWN_CHARGE_META);
+            $order->delete_meta_data(self::UNKNOWN_REFERENCE_META);
+            if ($unknown['state'] === 'paid') {
+                // Lets the merchant refund it with the order's Cardcom action, unless the order was paid by another deal.
+                if (!$order->get_date_paid()) self::store_token_charge_references($order, array('InternalDealNumber' => $unknown['deal']));
+                $order->add_order_note(sprintf(__('Cardcom: the customer was charged %1$s %2$s (deal %3$s), but this order no longer needs that payment. Refund this deal.', 'cardcom'),
+                    $unknown['charge']['sum'], $unknown['charge']['currency'], $unknown['deal']));
+            }
+            $order->save();
+        }
+
+        /**
+         * The customer pays an order whose earlier charge got no reply: find out first if it went through.
+         *
+         * @param $order WC_Order
+         * @return array|null process_payment result when the customer must not pay now, null to continue
+         */
+        private function resolve_unknown_charge_before_payment($order)
+        {
+            $unknown = $this->check_unknown_charge($order);
+            if ($unknown['state'] === 'none') return null;
+            if ($unknown['state'] === 'paid' && $this->settle_found_charge($order, $unknown)) {
+                return array('result' => 'success', 'redirect' => $this->get_return_url($order));
+            }
+            $message = $unknown['state'] === 'wait'
+                ? __('An earlier payment of this order is still being checked. Please try again in a few minutes.', 'cardcom')
+                : __('An earlier payment of this order was received, but the order total has changed since. Please contact the store.', 'cardcom');
+            wc_add_notice($message, 'error');
+            return $this->payment_failed($message);
+        }
+
+        /**
+         * The card to charge for a renewal: the one on the subscription now. A retry reuses the same renewal order,
+         * which still holds the card from when it was created, so a card replaced since then is only on the
+         * subscription (bug 6511). Falls back to the order's card when the subscriptions have none or disagree.
+         *
+         * @param $renewal_order WC_Order
+         * @return WC_Payment_Token | null
+         */
+        private function get_renewal_token($renewal_order)
+        {
+            $tokens = array();
+            if (function_exists('wcs_get_subscriptions_for_renewal_order')) {
+                foreach (wcs_get_subscriptions_for_renewal_order($renewal_order) as $subscription) {
+                    $token = $this->get_cardcom_token_from_order($subscription);
+                    if ($token) $tokens[$token->get_id()] = $token;
+                }
+            }
+            return count($tokens) === 1 ? reset($tokens) : $this->get_cardcom_token_from_order($renewal_order);
+        }
+
+        /**
+         * Triggered when a failed renewal order is paid. If the customer paid it, moves the subscription to the card they
+         * used, otherwise the next renewal charges the old, failing card again (bug 6511). An automatic retry, or an
+         * admin who marks the order as paid, saves no card on the order, so the subscription keeps its card.
+         *
+         * @param $subscription WC_Subscription
+         * @param $renewal_order WC_Order
+         */
+        public function cardcom_failing_payment_method_updated($subscription, $renewal_order)
+        {
+            $log_title = "cardcom_failing_payment_method_updated";
+            $paid_card = explode(':', (string)$renewal_order->get_meta('_cardcom_paid_card'));
+            if (count($paid_card) !== 2 || (int)$paid_card[0] !== (int)$renewal_order->get_id()) return;
+            $paid_token = WC_Payment_Tokens::get((int)$paid_card[1]);
+            if (!$paid_token || $paid_token->get_gateway_id() !== $this->id) return;
+            $this->detach_cardcom_tokens_from_order($subscription);
+            $this->save_token_in_order($paid_token, $subscription);
+            $this->save_token_in_order_v2($paid_token, $subscription);
+            $subscription->add_order_note(__('Cardcom: the next renewals will be charged to the card that paid the failed renewal order.', 'cardcom'));
+            self::cardcom_log($log_title, "Sub Id " . $subscription->get_id() . " moved to token " . $paid_token->get_id());
+        }
+
+        /**
+         * Reports a failed renewal charge to WooCommerce Subscriptions: the "failed" status is what puts the
+         * subscription on hold and schedules the automatic payment retry (bug 6511).
+         * An order that was already paid is left alone, e.g. when an error is thrown after the charge.
+         *
+         * @param $renewal_order WC_Order
+         */
+        private static function mark_renewal_failed($renewal_order)
+        {
+            if ($renewal_order->get_date_paid()) return;
+            $renewal_order->update_status('failed');
         }
 
         /**
@@ -4022,7 +4395,7 @@ function woocommerce_cardcom_init()
                 $request["TokenToCharge.CardOwnerPhone"] = self::get_clean_string($order->get_billing_phone());
                 $urlencoded = http_build_query($this->senitize($request));
                 $args = array('body' => $urlencoded,
-                    'timeout' => '10',
+                    'timeout' => self::HTTP_TIMEOUT,
                     'redirection' => 0, // never follow redirects with credentials in the body
                     'httpversion' => '1.0',
                     'blocking' => true,
@@ -4432,6 +4805,12 @@ function woocommerce_cardcom_init()
     }
 
     add_filter('woocommerce_payment_gateways', 'add_cardcom_gateway');
+
+    // Outside the gateway class: WooCommerce does not create the gateways by itself when a scheduled action runs.
+    add_action('cardcom_check_unknown_renewal_charge', function ($order_id) {
+        $gateways = WC()->payment_gateways()->payment_gateways();
+        if (isset($gateways['cardcom'])) $gateways['cardcom']->check_unknown_renewal_charge($order_id);
+    });
 
     
     add_action( 'woocommerce_blocks_loaded', 'woocommerce_gateway_cardcom_woocommerce_block_support');

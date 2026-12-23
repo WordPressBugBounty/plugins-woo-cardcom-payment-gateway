@@ -5,7 +5,7 @@ Tags: woocommerce, payment-gateway, checkout
 Requires at least: 7.0
 Requires PHP: 8.2
 Tested up to: 7.1
-Stable tag: 3.6.0.2
+Stable tag: 3.6.0.3
 License: GPLv2 or later
 License URI: https://secure.cardcom.co.il/Html/agreement/agreement.htm
 
@@ -129,6 +129,16 @@ Please advise [relevant support article](https://support.cardcom.solutions/hc/he
 
 == Changelog ==
 
+= 3.6.0.3 =
+* Fix: calls to Cardcom waited only 5 seconds, so when opening the payment page took a little longer the order failed with error 999 ("cURL error 28: Operation timed out"). Calls to Cardcom now wait up to 15 seconds.
+* Retries of a failed call to Cardcom stop after 25 seconds in total, so checkout stays within the usual PHP time limit.
+* The "something went wrong" e-mail now says which Cardcom call failed, how many tries were made and for how long.
+* Fix: a declined WooCommerce Subscriptions renewal now marks the renewal order as failed, so the store's automatic payment retries (if enabled) work. Before, the order stayed pending and no retry was scheduled.
+* Fix: when a customer replaces the card of a subscription, or pays a failed renewal with another card, the retries and the next renewals are charged to the new card.
+* When a charge of a saved card gets no reply, the plugin asks Cardcom whether the charge went through. A subscription renewal whose result is still not known stays pending and is checked again automatically, so the customer is not asked to pay twice.
+* Fix: in the block checkout, "Save payment information to my account" had no effect, so the card was not saved.
+* Fix: in the block checkout, a declined saved card now shows the reason instead of "Something went wrong".
+
 = 3.6.0.2 =
 * Fix: when the Cardcom terminal charges the customer a commission for installments, the commission was not added to the WooCommerce order. Capture Charge orders were later charged without the commission, and suspended-deal orders showed a lower total than the deal. The commission is now added to the order as a "Payment commission" fee line (no tax), so the order total, the Capture Charge amount and its invoice include it.
 
@@ -151,6 +161,9 @@ Please advise [relevant support article](https://support.cardcom.solutions/hc/he
 Please advise the [plugin development log](https://plugins.trac.wordpress.org/log/woo-cardcom-payment-gateway/) for changes.
 
 == Upgrade notice ==
+
+= 3.6.0.3 =
+Fixes payments failing with error 999 "cURL error 28: Operation timed out" when Cardcom took more than 5 seconds to answer.
 
 = 3.6.0.2 =
 Important for stores with installment commissions on the Cardcom terminal using Capture Charge or suspended deals: the commission was not charged.
